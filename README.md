@@ -2,17 +2,21 @@
 
 An 11 second video that zooms forever. Something tries to pull Doom's mask off, it snaps back on, and you fall into his eye, across the desert, down the sandworm's throat, and back out at Doom. Everything is drawn with letters, in plain Python.
 
+![Doom's mask, a dive through his eye into the desert, down the sandworm and back](docs/preview.gif)
+
 ## Run it
 
+You need Python 3.9 or newer and [ffmpeg](https://ffmpeg.org).
+
 ```bash
+python3 -m venv .venv
+source .venv/bin/activate        # Windows: .venv\Scripts\activate
 pip install -r requirements.txt
 python zoom.py --draft        # half size, about 15 seconds
 python zoom.py                # full 1080x1920 video
 python zoom.py --still 0 5    # pictures at those seconds
 python sound.py zoom.mp4      # add the sound effects
 ```
-
-You also need [ffmpeg](https://ffmpeg.org).
 
 ## How it works
 
