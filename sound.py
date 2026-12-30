@@ -6,9 +6,10 @@ Every sound wraps around the end of the video, so it loops as cleanly as the pic
 """
 import os, subprocess, sys, tempfile, wave
 import numpy as np
-from zoom import FPS, GLITCHES, SNAP, T, Doom, travel
+from zoom import FPS, GLITCHES, HOLD, SNAP, T, Doom, travel, when
 
-EYE, LIP, OUT = 4.0, 8.0, 9.7          # seconds: through the eye, past the worm's lip, back out at Doom
+EYE, LIP, OUT = when(.51), when(1.21), when(1.725)      # through the eye, past the worm's lip, back out at Doom
+PACE = (T - HOLD) / 10                 # faster zoom, shorter swells
 HIT = np.ceil(SNAP * FPS) / FPS        # the frame where the mask is back on
 SR = 48000
 N = round(T * SR)
@@ -108,10 +109,10 @@ def dives():
     speed = np.maximum(speed / speed.max(), 0)
     out = []
     for i in range(2):
-        side = 1 + (.35 if i else -.35) * np.tanh(since(EYE) * 4)                  # the eye goes by from left to right
-        eye = sweep(260 + 2300 * hump(EYE, .42, .26), 40 + 20 * i) * hump(EYE, .48, .27) * side
-        lip = sweep(170 + 900 * hump(LIP, .45, .5), 80 + 20 * i) * hump(LIP, .55, .5)
-        back = sweep(300 + 1200 * hump(OUT, .4, .35), 120 + 20 * i) * hump(OUT, .5, .45)
+        side = 1 + (.35 if i else -.35) * np.tanh(since(EYE) * 4 / PACE)                  # the eye goes by from left to right
+        eye = sweep(260 + 2300 * hump(EYE, .42 * PACE, .26 * PACE), 40 + 20 * i) * hump(EYE, .48 * PACE, .27 * PACE) * side
+        lip = sweep(170 + 900 * hump(LIP, .45 * PACE, .5 * PACE), 80 + 20 * i) * hump(LIP, .55 * PACE, .5 * PACE)
+        back = sweep(300 + 1200 * hump(OUT, .4 * PACE, .35 * PACE), 120 + 20 * i) * hump(OUT, .5 * PACE, .45 * PACE)
         out.append(.115 * eye + .065 * lip + .060 * back + .022 * noise(150, 800, 160 + i) * speed ** 2)
     return out
 
@@ -119,7 +120,7 @@ def dives():
 def desert():
     """Wind in gusts, a thin whistle over the dunes, and sand."""
     gust = .62 + .38 * np.sin(2 * np.pi * 5 * t / T + 1) * np.sin(2 * np.pi * 2 * t / T)
-    here = between(EYE + .1, LIP + .1, .7, .9)
+    here = between(EYE + .1, LIP + .1, .7 * PACE, .9 * PACE)
     air = lambda seed: np.fft.irfft(np.fft.rfft(noise(.5, 9, seed)), N)
     turn = 2 * np.pi * np.cumsum(640 * 2 ** (.5 * (gust - .6))) / SR
     whistle = air(200) * np.cos(turn) + air(201) * np.sin(turn)
@@ -128,15 +129,15 @@ def desert():
 
 def worm():
     """A growl that swells as the mouth gets closer and fills everything inside the throat."""
-    near = between(LIP - .7, OUT - .1, 2.4, .9) * (.55 + .45 * hump(LIP + .35, 1.1, 1.0))
-    beat = np.cumsum(15 + 9 * hump(LIP + .3, 1.2, .9)) / SR % 1
+    near = between(LIP - .7 * PACE, OUT - .1, 2.4 * PACE, .9 * PACE) * (.55 + .45 * hump(LIP + .35 * PACE, 1.1 * PACE, PACE))
+    beat = np.cumsum(15 + 9 * hump(LIP + .3 * PACE, 1.2 * PACE, .9 * PACE)) / SR % 1
     throat = np.exp(-beat * 3.2) * np.minimum(beat * 9, 1) * 1.3 + .25
-    return [near * np.tanh(1.5 * (.55 * noise(32, 80, 300) + .60 * sweep(170 + 260 * hump(LIP + .4, 1., .8), 310 + 20 * i, .6) * throat)) * .29 for i in range(2)]
+    return [near * np.tanh(1.5 * (.55 * noise(32, 80, 300) + .60 * sweep(170 + 260 * hump(LIP + .4 * PACE, PACE, .8 * PACE), 310 + 20 * i, .6) * throat)) * .29 for i in range(2)]
 
 
 def lair():
     """The low hum around Doom. It carries the loop from the last frame into the first."""
-    here = 1 - between(EYE, OUT, 1.0, 1.2)
+    here = 1 - between(EYE, OUT, PACE, 1.2 * PACE)
     here = here * (1 - .75 * between(HIT + .15, HIT + 1.3, .3, 1.2))                # a near silence after the slam
     f = lambda hz: 2 * np.pi * round(hz * T) / T * t
     return [here * (.030 * np.sin(f(55)) + .026 * np.sin(f(110 + d)) + .016 * np.sin(f(165 - d)) + .016 * np.sin(f(262 + d)) + .012 * np.sin(f(392 - d)) + .012 * noise(250, 1100, 350 + i)) for i, d in enumerate((0, .6))]

@@ -20,14 +20,15 @@ HANDLE = "@ericsamuel.dev"
 
 # ───────────── the camera ─────────────
 HOLD = 1.5                     # the zoom waits this long while something pulls at the mask
-T = 10.0 + HOLD                # seconds for one full loop through both worlds
+T = 6.5 + HOLD                 # seconds for one full loop through both worlds
 GRAB, SNAP = .30, 1.52         # when the pull starts, and when the mask slams back on
 TURN = .33                     # how far the pull twists the head, in radians (about 19 degrees)
 RATIO = 40.0                   # how much smaller each world is than the one around it
 U = np.log(RATIO)
 FAR = 3.0                      # camera distance when a world fills the frame
 MID = .365                     # height of the vanishing point on screen
-LINGER = .62                   # 0 = constant speed, near 1 = almost stops at each world
+LINGER = .62                   # 0 = constant speed, near 1 = almost stops at Doom's face
+ASK = .55, 1.09, 1.77          # how many worlds deep the ask shows, hides for the dive down the throat, and returns
 CELL, STEP, MARGIN = 11.0, .7, 1.8    # letter size, zoom between detail levels, how far they reach past the frame
 TOOTH = 15                     # letters per tooth
 
@@ -664,10 +665,16 @@ def world(img, sc, i, v, t, s):
 
 
 def travel(t):
-    """Total zoom at a moment: slow while a world fills the frame, fast in between."""
+    """Total zoom at a moment: slow on Doom's face, then it never lets up until he is back."""
     wait = lambda x: HOLD * soft((x + .2) / 2.3)
     q = (t - wait(t) - wait(t - T) + wait(0)) / (T - HOLD) * 2
-    return U * (q - LINGER / (2 * np.pi) * np.sin(2 * np.pi * q))
+    return U * (q - LINGER / (2 * np.pi) * (np.sin(np.pi * q) + np.sin(2 * np.pi * q) / 2))
+
+
+def when(worlds):
+    """The moment the camera is this many worlds deep."""
+    at = np.linspace(0, T, 2001)
+    return float(np.interp(worlds * U, [travel(x) for x in at], at))
 
 
 def clock(i, t):
@@ -716,7 +723,7 @@ def render(t, sc, s=1.):
     glitch(img, t, s)
 
     # words, on a patch of shade so they stay readable
-    a, b = float(np.clip((2.75 - t) / .3, 0, 1)), show(t, 7.75 + HOLD, T - .05, .25, .25)
+    a, b = float(np.clip((2.6 - t) / .3, 0, 1)), max(show(t, when(ASK[0]), when(ASK[1]), .2, .25), show(t, when(ASK[2]), T - .05, .2, .25))
     yy = (np.arange(h) / s - 316) / 118
     img *= (1 - .86 * max(a, b) * np.exp(-yy ** 4))[:, None, None].astype(np.float32)
     g.put(img, HOOK[0], 276, 70, ICE * 1.1, a, s)
