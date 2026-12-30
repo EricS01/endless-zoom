@@ -22,6 +22,7 @@ HANDLE = "@ericsamuel.dev"
 HOLD = 1.5                     # the zoom waits this long while something pulls at the mask
 T = 10.0 + HOLD                # seconds for one full loop through both worlds
 GRAB, SNAP = .30, 1.52         # when the pull starts, and when the mask slams back on
+TURN = .33                     # how far the pull twists the head, in radians (about 19 degrees)
 RATIO = 40.0                   # how much smaller each world is than the one around it
 U = np.log(RATIO)
 FAR = 3.0                      # camera distance when a world fills the frame
@@ -211,7 +212,7 @@ class Doom:
         if since < 0:
             shake = .10 * np.sin(t * 67) + .08 * np.sin(t * 103 + 1)
             pull = keys(t, (GRAB, 0), (GRAB + .26, .10), (GRAB + .46, .50), (GRAB + .60, .22), (GRAB + .92, .80), (SNAP - .18, .58), (SNAP - .02, 1.1))
-            return keys(t, (GRAB - .12, 0), (GRAB + .34, 1), (SNAP, 1.04)), pull * (1 + shake)
+            return keys(t, (GRAB - .14, 0), (GRAB + .56, .85), (SNAP, 1.04)), pull * (1 + shake)
         ring = np.exp(-since * 9) * np.cos(since * 34)
         return .92 * np.exp(-since * 11) * np.cos(since * 9) + .05 * ring, -.16 * np.exp(-since * 13) * np.cos(since * 40)
 
@@ -225,10 +226,10 @@ class Doom:
         x, y, z = p.T.copy()
         on = kind == 0
         roll = pull * (.035 + .02 * np.sin(t * 59))
-        x, y = np.where(on, x - roll * (y + .5) - .025 * pull, x), np.where(on, y + roll * x + .018 * pull, y)
+        x, y = np.where(on, x - roll * (y + .5) - .060 * pull, x), np.where(on, y + roll * x + .018 * pull, y)
         z = np.where(on, z + .21 * pull + .10 * pull * (y + .1), z)
         z = np.where(kind == 1, z * (1 - .78 * np.clip(turn, 0, 1.1)), z)          # the hood falls back
-        yaw = .60 * turn * np.array([1, .30, .10, .30, 0, 1])[kind]
+        yaw = TURN * turn * np.array([1, .30, .10, .30, 0, 1])[kind]
         c, n = np.cos(yaw), np.sin(yaw)
         return np.stack([c * x - n * z, y, n * x + c * z], 1).astype(np.float32)
 
@@ -595,7 +596,7 @@ def world(img, sc, i, v, t, s):
             was, turn, now, near = follow[-1 if twin else 1]
             X, Y = ((np.stack([X, Y], 1) - was) @ turn + now).T
             if sc.front is not None and twin:               # the far eye slips behind the nose
-                a = a * (sc.front[spot(wd / 2 + X * half, MID * H * s - Y * half)] > near - .12)
+                a = a * (sc.front[spot(wd / 2 + X * half, MID * H * s - Y * half)] > near - .19)
         x, y = wd / 2 + (X + sc.shake[0]) * half, MID * H * s - (Y + sc.shake[1]) * half
         if busy and kind is not None and sc.front is not None:
             a = a * np.where(gap > sc.front[spot(x, y)] + .055, .04, 1.)
@@ -618,6 +619,10 @@ def world(img, sc, i, v, t, s):
     j = min(int(f), len(L) - 2)
     if busy:
         p, k = L[j]["p"], L[j]["k"]
+        ex, ey = (q.ravel() for q in np.meshgrid(np.arange(-.29, .29, .008), np.arange(0, .19, .008)))
+        eyes = w.hole(ex, ey) < .004                        # nothing behind the mask shows through the eyes
+        p = np.concatenate([p, np.stack([ex, ey, ex * 0 + w.gate], 1)[eyes].astype(np.float32)])
+        k = np.concatenate([k, np.zeros(eyes.sum(), np.int8)])
         X, Y, _, gap = project(p, k)
         front = np.full(gw * gh, 99., np.float32)
         use = k < 4
@@ -638,7 +643,7 @@ def world(img, sc, i, v, t, s):
                     mix = np.random.default_rng(int(t * FPS)).random(len(chars))
                     chars = np.where((mix < .4 * glitching(t)) & (L[q]["k"] == 0), (mix * 1e4).astype(int) % len(w.text), chars)
                 col = L[q]["c"] + w.light(p, L[q]["k"], L[q]["n"], t) if busy else L[q]["c"]
-                size = L[q]["u"] * (1 + .45 * np.clip(L[q]["n"], 0, 1) * min(1., w.struggle(t)[0])) if busy else L[q]["u"]
+                size = L[q]["u"] * (1 + .45 * np.clip(L[q]["n"], 0, 1) * (L[q]["k"] == 0) * min(1., w.struggle(t)[0])) if busy else L[q]["u"]
                 draw(p, col * share * pulse(p) * sc.flare(outer), size, chars, twin=twin, kind=L[q]["k"])
     if v > -2.6:
         r = sc.dust[i % 2]
