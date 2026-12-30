@@ -108,45 +108,71 @@ def march(solid, c, d, m, X, Y, zs):
 # ───────────── world 1: the mask ─────────────
 class Doom:
     name, text = "doom", "DOOMSDAY "
-    target, gate = np.array([.17, .065]), .2          # the eye we fall into, and how deep it sits
+    target, gate = np.array([.172, .084]), .2         # the eye we fall into, and how deep it sits
     steps = np.arange(.62, -.36, -.006)
-    RIVETS = [(.275, .30), (.30, .02), (.285, -.14), (.245, -.34), (.20, -.52), (.07, -.585), (.10, .27), (.19, .285)]
+    RIVETS = [(.195, .205), (.225, -.055), (.292, -.075), (.245, -.335), (.105, -.50)]
+    HEIGHTS = [-1.3, -.80, -.60, -.30, 0, .20, .33, .40]
+    OPENING = [.52, .46, .43, .425, .385, .30, .17, .0]        # half width of the hood's opening at those heights
 
     @staticmethod
-    def hole(x, y):
+    def brow(a):
+        return .058 + .118 * np.clip((a - .035) / .27, 0, 1) ** .62
+
+    @classmethod
+    def hole(cls, x, y):
         a = np.abs(x)
-        return np.maximum.reduce([y - (.073 + .22 * a), .015 + .16 * np.abs(a - .17) - y, .062 - a, a - .285])
+        return np.maximum.reduce([y - cls.brow(a) + .010, .020 + .20 * (a - .06) + 1.0 * np.clip(a - .215, 0, 1) - y, .060 + .30 * (.09 - y) - a, a - .285])
+
+    @classmethod
+    def mouth(cls, x, y):
+        a, frown = np.abs(x), .020 * (np.abs(x) / .13) ** 3
+        return np.maximum.reduce([y + .283 + frown, -.350 - .5 * frown - y, a - .128 - .25 * (y + .32)])
 
     @classmethod
     def relief(cls, x, y):
         a = np.abs(x)
-        # faceplate
-        edge = np.interp(y, [-.63, -.60, -.50, -.36, -.10, .12, .34, .44, .50], [.10, .175, .225, .27, .315, .33, .315, .26, -.10]) - a
-        brow = .085 + .22 * a
-        z = .06 + .30 * np.sqrt(np.clip(1 - (x / .43) ** 2, 0, 1)) - .10 * y ** 2
-        z += np.where(y > brow, .055 * np.exp(-(y - brow) / .13), -.022 * np.exp(-(brow - y) / .10))
-        eye = cls.hole(x, y)
-        n = np.clip((.10 - y) / .27, 0, 1)
-        z += np.where((y > -.17) & (y < .12), .10 * np.clip(1 - a / (.024 + .055 * n), 0, 1) ** .7 * n ** .5 + .025 * (a < .02), 0)
-        mouth = np.maximum(a - .165, np.abs(y + .345) - .046)
-        z += np.where(mouth < 0, -.055 + .05 * (np.abs((x / .036) % 1 - .5) < .20), .018 * (mouth < .018))
-        for p, q in (((.095, -.15), (.215, -.255)), ((.215, -.255), (.235, -.50)), ((.0, .16), (.0, .5)), ((.0, -.42), (.0, -.62)), ((.10, .20), (.31, .20))):
-            z -= .022 * np.exp(-(segment(a, y, p, q) / .006) ** 2)
+        # faceplate: flat front, angled cheeks, square jaw
+        edge = np.interp(y, [-.575, -.56, -.50, -.42, -.30, -.05, .12, .34, .46], [.150, .172, .215, .258, .285, .312, .325, .315, .27]) - a
+        z = .36 - .62 * .022 * np.logaddexp(0, (a - .13) / .022) - .9 * np.clip(a - .25, 0, 1) - .30 * (y + .02) ** 2
+        brow, eye = cls.brow(a), cls.hole(x, y)
+        above = y - brow
+        # two brow plates with rounded lips, split by a ridge that runs into the nose
+        z += np.where(above > 0, .060 * soft(above / .022) * np.exp(-above / .22), -.020 * np.exp(above / .05))
+        z += np.where(above > -.02, np.where(a < .032, .090 - .060 * soft(above / .022) * np.exp(-np.clip(above, 0, 9) / .22), 0) - .022 * np.exp(-((a - .038) / .005) ** 2), 0)
+        # a rim under each eye
+        z += .024 * ((eye > .003) & (eye < .020) & (above < 0))
+        # nose: a wedge with a flat front
+        n = np.clip((.075 - y) / .29, 0, 1)
+        w, f = .034 + .056 * n, .018 + .026 * n
+        z += np.where((y < .085) & (y > -.215 + 2.4 * a ** 2), (.082 + .045 * n) * np.clip((w - a) / (w - f), 0, 1), 0)
+        # cheek plates overlap: one under the eye, one further back
+        seam = np.interp(a, [.06, .09, .13, .20, .33], [.0, -.075, -.130, -.185, -.215])
+        back = -.085 - .35 * (a - .19)
+        z += np.where((y > seam) & (above < 0) & (a > .05), .020 + .014 * ((y < back) & (a > .19)), 0)
+        z -= .020 * np.exp(-((y - seam) / .006) ** 2) * (a > .075) * (above < 0)
+        # open mouth with a lip around it, and a heavy chin
+        gap = cls.mouth(x, y)
+        z += np.where(gap < 0, -.13, .026 * np.exp(-((gap - .012) / .011) ** 2))
+        z += .030 * soft((-.395 - y) / .03) * soft((.150 - a) / .02)
+        z -= .018 * np.exp(-(segment(a, y, (.150, -.335), (.172, -.56)) / .006) ** 2)
         for p in cls.RIVETS:
-            z += np.sqrt(np.clip(.017 ** 2 - (a - p[0]) ** 2 - (y - p[1]) ** 2, 0, None)) * 1.3
-        face = np.where((edge > 0) & (y > -.625), z, -9)
-        # hood and cloak
-        wide = .53 - .20 * np.clip(y - .05, 0, 1) ** 1.3 + .10 * np.clip(-.1 - y, 0, 1)
-        e = np.sqrt((x / wide) ** 2 + ((y + .02) / np.where(y > -.02, .60, 1.08)) ** 2)
-        hang = np.clip((.15 - y) / .5, 0, 1) * np.clip((e - .70) / .2, 0, 1)
-        fold = hang * (.022 * np.sin(np.arctan2(a, y + .75) * 19 + 1.5 * np.sin(y * 5)) + .008 * np.sin(a * 60 + y * 14))
-        rise = np.clip((e - .60) / .10, 0, 1)
-        hood = np.where(e < 1, np.where(e < .70, .44 * soft(rise), .06 + .38 * np.sqrt(np.clip(1 - ((e - .70) / .31) ** 2, 0, 1))) + fold, -9)
-        top = -.70 + .23 * soft(a / .36) - .50 * np.clip(a - .36, 0, 3) ** 1.25
-        cape = np.where(y < top, .16 + .15 * np.clip((top - y) / .12, 0, 1) ** .5 - .10 * a ** 2 + .045 * np.sin(17 * x + 3 * np.sin(2.5 * y) + 2 * np.sign(x)) + .018 * np.sin(39 * x + 4 * y), -9)
-        r = np.hypot(a - .43, y + .74)
-        clasp = np.where(r < .105, .40 + .02 * np.cos(r * 130) + .03 * np.sqrt(np.clip(1 - (r / .105) ** 2, 0, 1)), -9)
-        return np.where(eye < 0, -9, np.stack([face, hood, cape, clasp]))
+            z += np.sqrt(np.clip(.013 ** 2 - (a - p[0]) ** 2 - (y - p[1]) ** 2, 0, None)) * 1.2
+        face = np.where((edge > 0) & (y > -.57) & (y < .45), z, -9)
+        # hood: loose and pointed, hanging forward over the forehead
+        gape = np.interp(y, cls.HEIGHTS, cls.OPENING)
+        out = np.interp(y, [-1.3, -.80, -.50, -.20, .10, .30, .42, .50, .555, .585], [.95, .74, .655, .60, .525, .43, .335, .235, .12, 0])
+        rim = np.where(y > .40, np.hypot(a, y - .40), a - gape)
+        q = np.clip((a - gape) / (out - gape + 1e-6), 0, 1)
+        fold = (.020 * np.sin(q * 11 + 2.2 * y + .5) + .010 * np.sin(q * 25 - 4 * y)) * np.clip((.42 - y) / .35, 0, 1) * soft(rim / .08)
+        dome = np.sqrt(np.clip(1 - (a / (out + 1e-6)) ** 4, 0, 1)) * np.sqrt(np.clip(1 - np.clip((y - .36) / .225, 0, 1) ** 3, 0, 1))
+        hood = np.where((a < out) & (y < .585), np.where(rim < 0, .02, .06 + .44 * soft(rim / .05) ** .6 * dome + fold), -9)
+        # knit collar bunched under the chin, then the cloak over the shoulders
+        sag = y - .62 * a ** 2
+        collar = np.where((sag < -.545) & (a < .60), .20 - .25 * a ** 2 + .040 * np.sin(sag * 34 + 2 * np.sin(x * 4)) + .006 * np.sin(x * 150 + 40 * sag) * np.sin(sag * 190), -9)
+        top = -.52 - .52 * np.clip(a - .46, 0, 3) ** 1.2
+        cape = np.where((y < top) & (a > .16 + .62 * np.clip(y + 1.12, 0, 1)), .27 + .12 * np.clip((top - y) / .10, 0, 1) ** .5 - .12 * a ** 2
+                        + .040 * np.sin(15 * x + 3 * np.sin(2.2 * y) + 2 * np.sign(x)) + .014 * np.sin(37 * x + 4 * y), -9)
+        return np.where(eye < 0, -9, np.stack([face, hood, cape, collar]))
 
     @classmethod
     def solid(cls, x, y, z):
@@ -164,12 +190,17 @@ class Doom:
         nook = np.clip(1 - 26 * np.clip(around - h, 0, 1), .12, 1)           # grooves and corners stay dark
         eye = cls.hole(x, y)
         fire = np.exp(-np.clip(eye, 0, 9) / .014)[:, None]
-        shade = np.clip(1 - np.clip((y - .24) / .25, 0, 1) * .75, 0, 1) * np.clip((.36 - np.abs(x)) / .07, .25, 1)
-        steel = .05 + .12 * lit(0, .1, 1) ** 4 + .72 * lit(-.6, .55, .6) ** 2.6 + 1.1 * lit(-.42, .42, .80) ** 22 + .45 * lit(.95, .1, .25) ** 3 + .06 * noise(x * 40, y * 40)
-        cloth = .03 + .70 * lit(-.7, .6, .45) ** 2.2 + .55 * lit(.9, .25, .2) ** 2.4
-        cloth = cloth * np.where(kind == 1, np.clip((h - .04) / .34, .02, 1), np.clip((-.38 - y) / .22, 0, 1))
+        # the hood throws its shadow over the forehead and temples
+        gape = np.interp(y, cls.HEIGHTS, cls.OPENING)
+        shade = np.clip((.36 - y) / .20, .10, 1) * np.clip((gape - np.abs(x)) / .13, .12, 1)
+        worn = .78 + .44 * noise(x * 34, y * 34) * noise(x * 90 + 7, y * 90) * 2
+        steel = .05 + .20 * lit(-.1, .1, 1) ** 6 + .85 * lit(-.66, .52, .54) ** 3 + 1.3 * lit(-.36, .40, .84) ** 30 + .60 * lit(.95, .15, .28) ** 6
+        steel = steel * worn * np.where(cls.mouth(x, y) < 0, .03, 1)
+        cloth = .02 + .62 * lit(-.7, .55, .5) ** 2.4 + .55 * lit(.9, .25, .2) ** 2.6
+        cloth = cloth * np.where(kind == 1, np.clip((h - .05) / .30, .0, 1), np.clip((-.42 - y) / .25, 0, 1))
+        knit = (.02 + .50 * lit(-.5, .7, .5) ** 2) * np.clip((-.52 - y) / .16, 0, 1) * (.6 + .4 * np.sin(x * 150 + 40 * (y - .62 * x ** 2)))
         col = np.where((kind == 0)[:, None], ramp(steel * shade * nook, DARK, STEEL, ICE), ramp(cloth * nook ** .5, MOSS, GREEN, MINT))
-        col = np.where((kind == 3)[:, None], ramp(.15 + .9 * lit(-.5, .6, .6) ** 2, RUST, GOLD, CREAM), col)
+        col = np.where((kind == 3)[:, None], ramp(knit * nook ** .5, DARK, lerp(STEEL, GREEN, .45), ICE), col)
         col += AMBER * fire * .55 * (kind == 0)[:, None]
         # the air: smoke, and a ring of old magic
         r, a = np.hypot(x, y - .05), np.arctan2(y - .05, x)
