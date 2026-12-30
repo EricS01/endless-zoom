@@ -19,7 +19,9 @@ CTA = ("comment DOOM or DUNE", "and I'll send you the code")
 HANDLE = "@ericsamuel.dev"
 
 # ───────────── the camera ─────────────
-T = 10.0                       # seconds for one full loop through both worlds
+HOLD = 1.5                     # the zoom waits this long while something pulls at the mask
+T = 10.0 + HOLD                # seconds for one full loop through both worlds
+GRAB, SNAP = .30, 1.52         # when the pull starts, and when the mask slams back on
 RATIO = 40.0                   # how much smaller each world is than the one around it
 U = np.log(RATIO)
 FAR = 3.0                      # camera distance when a world fills the frame
@@ -33,7 +35,7 @@ ICE, STEEL, DARK = rgb(.86, 1, 1), rgb(.46, .66, .72), rgb(.05, .11, .13)
 GREEN, MOSS, MINT = rgb(.05, .80, .34), rgb(0, .16, .07), rgb(.62, 1, .72)
 GOLD, AMBER, CREAM = rgb(1, .70, .22), rgb(1, .42, .07), rgb(1, .88, .62)
 RUST, NIGHT, BLUE = rgb(.34, .07, .02), rgb(.03, .05, .20), rgb(.25, .45, 1)
-MOON, PINK = rgb(.72, .86, 1), rgb(1, .25, .45)
+MOON, NEON, SPARK = rgb(.72, .86, 1), rgb(.16, 1.25, .04), rgb(.85, 1.9, .45)
 
 
 def depth(v):
@@ -179,6 +181,93 @@ class Doom:
         return z - cls.relief(x, y).max(0)
 
     @classmethod
+    def piece(cls, x, y, seen):
+        """0 mask, 1 hood, 2 cloak, 3 collar, 4 the air behind"""
+        return np.where(seen, cls.relief(x, y).argmax(0), 4)
+
+    @classmethod
+    def facing(cls, x, y):
+        """How much each letter faces sideways, -1 to 1."""
+        side = [cls.relief(x + e, y).max(0) for e in (-.004, .004)]
+        slope = np.clip((side[0] - side[1]) / .008, -6, 6)
+        return slope / np.sqrt(1 + slope ** 2)
+
+    @classmethod
+    def light(cls, p, kind, facing, t):
+        """Extra light on the figure from the green energy, and on whatever has turned toward us."""
+        turn, pull = cls.struggle(t)
+        right = np.clip(facing, 0, 1)
+        flicker = .8 + .2 * np.sin(t * 53)
+        metal = NEON * (np.clip(pull, 0, 1) * flicker * (.42 * right + .75 * np.clip((p[:, 0] - .22) / .09, 0, 1)))[:, None] + STEEL * (.55 * np.clip(turn, 0, 1) * right)[:, None]
+        cloth = NEON * (.60 * np.clip(pull, 0, 1) * flicker * np.exp(-((p[:, 0] - .40) / .11) ** 2) * np.clip((.45 - p[:, 1]) / .2, 0, 1) * np.clip((p[:, 1] + .75) / .3, 0, 1))[:, None]
+        return np.where((kind == 0)[:, None], metal, np.where((kind == 1)[:, None], cloth, 0)).astype(np.float32)
+
+    @staticmethod
+    def struggle(t):
+        """How far the head is turned and how far the mask is off, 0 to 1."""
+        if not GRAB - .15 < t < SNAP + .8:
+            return 0., 0.
+        since = t - SNAP
+        if since < 0:
+            shake = .10 * np.sin(t * 67) + .08 * np.sin(t * 103 + 1)
+            pull = keys(t, (GRAB, 0), (GRAB + .26, .10), (GRAB + .46, .50), (GRAB + .60, .22), (GRAB + .92, .80), (SNAP - .18, .58), (SNAP - .02, 1.1))
+            return keys(t, (GRAB - .12, 0), (GRAB + .34, 1), (SNAP, 1.04)), pull * (1 + shake)
+        ring = np.exp(-since * 9) * np.cos(since * 34)
+        return .92 * np.exp(-since * 11) * np.cos(since * 9) + .05 * ring, -.16 * np.exp(-since * 13) * np.cos(since * 40)
+
+    @classmethod
+    def pose(cls, p, kind, t):
+        """Moves every piece while the mask is being pulled. kind 5 is the head under the mask."""
+        turn, pull = cls.struggle(t)
+        if not turn and not pull:
+            return p
+        kind = np.broadcast_to(kind, len(p))
+        x, y, z = p.T.copy()
+        on = kind == 0
+        roll = pull * (.035 + .02 * np.sin(t * 59))
+        x, y = np.where(on, x - roll * (y + .5) - .025 * pull, x), np.where(on, y + roll * x + .018 * pull, y)
+        z = np.where(on, z + .21 * pull + .10 * pull * (y + .1), z)
+        z = np.where(kind == 1, z * (1 - .78 * np.clip(turn, 0, 1.1)), z)          # the hood falls back
+        yaw = .60 * turn * np.array([1, .30, .10, .30, 0, 1])[kind]
+        c, n = np.cos(yaw), np.sin(yaw)
+        return np.stack([c * x - n * z, y, n * x + c * z], 1).astype(np.float32)
+
+    @classmethod
+    def energy(cls, t, r):
+        """Green strands that will not let the mask go, and the sparks when it lands."""
+        turn, pull = cls.struggle(t)
+        since = t - SNAP
+        out = []
+        if pull > .02 and since < 0:
+            n, m = 118, 26
+            q = r[:n]
+            side = np.where(np.arange(n) % 2, 1., -1.)
+            y = -.55 + .98 * q[:, 0]
+            a = np.interp(y, [-.575, -.50, -.42, -.30, -.05, .12, .34, .46], [.150, .215, .258, .285, .312, .325, .315, .27])
+            under = np.arange(n) % 9 == 0                       # a few come from under the chin
+            y, a = np.where(under, -.56, y), np.where(under, .15 * q[:, 1], a)
+            edge = np.stack([side * a, y, .36 - .62 * np.clip(a - .13, 0, 1) - .9 * np.clip(a - .25, 0, 1) - .03], 1)
+            skull = np.stack([side * a * (.80 + .42 * q[:, 1]), y * .95 + .26 * (q[:, 2] - .5), -.20 + .20 * q[:, 3]], 1)
+            A, B = cls.pose(edge, 0, t), cls.pose(skull, 5, t)
+            def at(u):
+                wave = np.sin(np.pi * u)
+                p = lerp(A[:, None], B[:, None], u[None, :, None]).copy()
+                for k, f in ((1, 1.), (0, .5)):
+                    p[..., k] += f * wave * (.030 * np.sin(u * 8 + t * 24 + q[:, 4:5] * 40) + .016 * np.sin(u * 21 - t * 41 + q[:, 5:6] * 40))
+                return p.reshape(-1, 3)
+            u = np.linspace(0, 1, m)
+            hot = (.35 + .65 * np.sin(u * 7 - t * 19 + q[:, 4:5] * 30) ** 2) * (.6 + .4 * np.sin(t * 47 + q[:, 5:6] * 50))
+            glow = min(1., pull * 1.4)
+            out.append((at(u), at(u + .03), lerp(NEON * .55, SPARK, hot.reshape(-1, 1) ** 3) * glow * np.repeat(.45 + .9 * q[:, 1] ** 3, m)[:, None], np.repeat(6.5 + 6.5 * q[:, 1] ** 3, m)))
+        if 0 <= since < .7:
+            q = r[150:520]
+            a = q[:, 0] * 2 * np.pi
+            fly = 1 - np.exp(-since * 6)
+            p = np.stack([np.cos(a) * (.30 + (.25 + .9 * q[:, 1]) * fly), -.06 + np.sin(a) * (.50 + (.25 + .8 * q[:, 1]) * fly) - .5 * since ** 2, .15 + .5 * q[:, 2] * fly], 1)
+            out.append((p, p * 1.02, lerp(NEON * 1.3, SPARK * 1.2, q[:, 3:4]) * np.exp(-since * 5), 7 + 9 * q[:, 4]))
+        return out
+
+    @classmethod
     def paint(cls, x, y, z, seen):
         """Colors for every letter: seen marks the ones on the figure, the rest is the air behind it."""
         layers = cls.relief(x, y)
@@ -240,6 +329,14 @@ class Dune:
     @staticmethod
     def hole(x, y):
         return np.hypot(x + .16, y - .13) - .068
+
+    @staticmethod
+    def piece(x, y, seen):
+        return np.zeros(len(x), int)
+
+    @staticmethod
+    def facing(x, y):
+        return np.zeros(len(x))
 
     @staticmethod
     def throat(z):
@@ -389,7 +486,8 @@ def layer(job):
     paint = w.paint(x[ok], y[ok], z[ok], seen[ok])
     keep = paint.max(1) > .02
     return dict(p=np.stack([x[ok], y[ok], z[ok]], 1)[keep].astype(np.float32), c=paint[keep].astype(np.float32),
-                t=((col - 7 * row) % len(w.text))[ok][keep].astype(np.int8), u=(ch * (d - z[ok][keep]) / (m * d)).astype(np.float32))
+                t=((col - 7 * row) % len(w.text))[ok][keep].astype(np.int8), k=w.piece(x[ok], y[ok], seen[ok])[keep].astype(np.int8),
+                n=w.facing(x[ok], y[ok])[keep].astype(np.float32), u=(ch * (d - z[ok][keep]) / (m * d)).astype(np.float32))
 
 
 def build():
@@ -403,35 +501,84 @@ def build():
         os.makedirs(os.path.dirname(path), exist_ok=True)
         np.savez(path, **{f"{k}{n}": a for n, one in enumerate(done) for k, a in one.items()})
     f = np.load(path)
-    get = lambda n: {k: f[f"{k}{n}"] for k in "pctu"}
+    get = lambda n: {k: f[f"{k}{n}"] for k in "pctukn"}
     return [[get(i * len(LEVELS) + j) for j in range(len(LEVELS))] for i in range(2)]
 
 
 class Scene:
     def __init__(self):
         self.layers = build()
+        self.now, self.shake, self.front = 0., (0., 0.), None
         self.dust = np.random.default_rng(5).random((2, 1100, 6))
+
+    def clock(self, i):
+        return clock(i, self.now)
+
+    def flare(self, outer):
+        """The eyes blaze as the mask locks back in."""
+        since = self.now - SNAP
+        return 1 + 1.6 * np.exp(-since * 3.2) if outer is Doom and 0 <= since < 2 else 1.
+
+
+def at_time(sc, t):
+    """Shakes the camera when the mask lands."""
+    since = t - SNAP
+    k = .030 * np.exp(-since * 8) if 0 <= since < .8 else 0.
+    if GRAB + .2 < t < SNAP:
+        k = .0025
+    sc.now, sc.shake = t, (k * np.sin(t * 83), k * np.cos(t * 97))
+
+
+def camera(i, v, t):
+    """Turns places in world i into screen positions, scale, and distance."""
+    w = WORLDS[i % 2]
+    d, m, c = depth(v), np.exp(v), pan(i, v)
+    sway = .10 * np.sin(t * .9 + .5) * (1 - soft(v / 1.3)) * soft((v + 2.2) / 1.6)
+    cs, sn = np.cos(sway), np.sin(sway)
+
+    def project(p, kind=None, still=False):
+        if still:
+            x, y, z = p.T
+        else:
+            if kind is not None and w is Doom:
+                p = w.pose(p, kind, t)
+            x, y = p[:, 0] - w.target[0], p[:, 1]
+            x, z = w.target[0] + cs * x + sn * p[:, 2], cs * p[:, 2] - sn * x
+        k = m * d / np.maximum(d - z, 1e-3)
+        return k * (x - c[0]), k * (y - c[1]), k, d - z
+    return project
 
 
 def world(img, sc, i, v, t, s):
     """Draws one world at zoom level v. 0 fills the frame, U puts the camera at the next world."""
     w, half, (h, wd) = WORLDS[i % 2], W / 2 * s, img.shape[:2]
-    d, m, c = depth(v), np.exp(v), pan(i, v)
-    sway = .10 * np.sin(t * .9 + .5) * (1 - soft(v / 1.3)) * soft((v + 2.2) / 1.6)
-    cs, sn = np.cos(sway), np.sin(sway)
+    d = depth(v)
     fade = float(soft((v + U + 1.2) / .9))
-
-    def project(p):
-        x = p[:, 0] - w.target[0]
-        x, z = w.target[0] + cs * x + sn * p[:, 2], cs * p[:, 2] - sn * x
-        k = m * d / np.maximum(d - z, 1e-3)
-        return k * (x - c[0]), k * (p[:, 1] - c[1]), k, d - z
-
+    project = camera(i, v, t)
     outer = WORLDS[(i - 1) % 2]
     D, M, C = depth(v + U), np.exp(v + U), pan(i - 1, v + U)
+    busy = w is Doom and any(w.struggle(t))
+    cell = 9 * s                                            # a coarse map of what is in front, only needed while things turn
+    gw, gh = int(wd / cell) + 3, int(h / cell) + 3
+    spot = lambda x, y: np.clip((y / cell).astype(int) + 1, 0, gh - 1) * gw + np.clip((x / cell).astype(int) + 1, 0, gw - 1)
+    if i == 0:
+        sc.front = None
 
-    def draw(p, col, size, chars, tip=None, twin=0.):
-        X, Y, k, gap = project(p)
+    # each eye carries its own small desert, and it has to follow the mask
+    follow = {}
+    if outer is Doom and v + U < 1.3:
+        seen_by = camera(i - 1, v + U, sc.clock(i - 1))
+        for side in (1, -1):
+            e = np.array([side * outer.target[0], outer.target[1], outer.gate])
+            pts = np.float32([e, e + [.05, 0, 0], e + [0, .05, 0]])
+            X0, Y0, _, _ = seen_by(pts, still=True)
+            X1, Y1, _, gap = seen_by(pts, kind=0)
+            basis = np.array([[X0[1] - X0[0], Y0[1] - Y0[0]], [X0[2] - X0[0], Y0[2] - Y0[0]]])
+            moved = np.array([[X1[1] - X1[0], Y1[1] - Y1[0]], [X1[2] - X1[0], Y1[2] - Y1[0]]])
+            follow[side] = (np.array([X0[0], Y0[0]]), np.linalg.solve(basis, moved), np.array([X1[0], Y1[0]]), gap[0])
+
+    def draw(p, col, size, chars, tip=None, twin=0., kind=None):
+        X, Y, k, gap = project(p, kind)
         X = X - twin
         ok = (gap > .035) & (np.abs(X) < 1.12) & (Y < 1.45) & (Y > -1.3)
         a = np.clip((gap - .035) / .05, 0, 1) * fade
@@ -444,10 +591,17 @@ def world(img, sc, i, v, t, s):
             a = a * np.clip(-outer.hole(C[0] + X * q, C[1] + Y * q) / q / .02, 0, 1)
             if outer is Doom:                               # each eye shows its own copy
                 a = a * ((C[0] + X * q > 0) == (twin == 0))
-        y = MID * H * s - Y * half
+        if follow:
+            was, turn, now, near = follow[-1 if twin else 1]
+            X, Y = ((np.stack([X, Y], 1) - was) @ turn + now).T
+            if sc.front is not None and twin:               # the far eye slips behind the nose
+                a = a * (sc.front[spot(wd / 2 + X * half, MID * H * s - Y * half)] > near - .12)
+        x, y = wd / 2 + (X + sc.shake[0]) * half, MID * H * s - (Y + sc.shake[1]) * half
+        if busy and kind is not None and sc.front is not None:
+            a = a * np.where(gap > sc.front[spot(x, y)] + .055, .04, 1.)
         a = a * np.clip((1335 - y / s) / 110, 0, 1)
         on = np.flatnonzero(ok & (a > .012))
-        x, y, px, col = wd / 2 + X[on] * half, y[on], px[on], col[on] * a[on, None]
+        x, y, px, col = x[on], y[on], px[on], col[on] * a[on, None]
         tiny = px < 5.5
         if tiny.any():
             g.dots(img, x[tiny], y[tiny], (col[tiny] * (.30 * px[tiny] ** 2)[:, None]).astype(np.float32))
@@ -462,7 +616,16 @@ def world(img, sc, i, v, t, s):
     L = sc.layers[i % 2]
     f = np.clip((v - LEVELS[0]) / STEP, 0, len(L) - 1)
     j = min(int(f), len(L) - 2)
+    if busy:
+        p, k = L[j]["p"], L[j]["k"]
+        X, Y, _, gap = project(p, k)
+        front = np.full(gw * gh, 99., np.float32)
+        use = k < 4
+        np.minimum.at(front, spot(wd / 2 + (X[use] + sc.shake[0]) * half, MID * H * s - (Y[use] + sc.shake[1]) * half), gap[use].astype(np.float32))
+        sc.front = cv2.erode(front.reshape(gh, gw), np.ones((3, 3), np.uint8)).ravel()
     pulse = lambda p: 1 + .55 * np.exp(-((np.hypot(p[:, 0] - w.target[0], p[:, 1] - w.target[1]) - (t + 1.4) * .75) / .13) ** 2)[:, None]
+    if w is Doom:                                           # the shockwave when the mask lands
+        pulse = lambda p: 1 + 1.7 * np.exp(-max(t - SNAP, 0) * 3) * (t > SNAP) * np.exp(-((np.hypot(p[:, 0], p[:, 1] + .05) - (t - SNAP) * 2.4) / .10) ** 2)[:, None]
     if v < -1.9:                                            # still far away: just a warm glow behind the eyes
         page, img = img, np.zeros_like(img)
     twins = (0., 2 * outer.target[0] * M) if outer is Doom and D > outer.gate and v < -1. else (0.,)
@@ -470,11 +633,20 @@ def world(img, sc, i, v, t, s):
         if share > .01:
             p = L[q]["p"]
             for twin in twins:
-                draw(p, L[q]["c"] * share * pulse(p), L[q]["u"], L[q]["t"], twin=twin)
+                chars = L[q]["t"]
+                if busy and glitching(t):                   # letters on the mask scramble too
+                    mix = np.random.default_rng(int(t * FPS)).random(len(chars))
+                    chars = np.where((mix < .4 * glitching(t)) & (L[q]["k"] == 0), (mix * 1e4).astype(int) % len(w.text), chars)
+                col = L[q]["c"] + w.light(p, L[q]["k"], L[q]["n"], t) if busy else L[q]["c"]
+                size = L[q]["u"] * (1 + .45 * np.clip(L[q]["n"], 0, 1) * min(1., w.struggle(t)[0])) if busy else L[q]["u"]
+                draw(p, col * share * pulse(p) * sc.flare(outer), size, chars, twin=twin, kind=L[q]["k"])
     if v > -2.6:
         r = sc.dust[i % 2]
         p, col = w.drift(t + 20, r)
         draw(p, col * .9 * float(soft((v + 2.6) / 1.5)), np.full(len(p), 11.), (r[:, 0] * 97).astype(int) % len(w.text))
+        if w is Doom:
+            for p, tip, col, size in w.energy(t, r):
+                draw(p, col, size, np.arange(len(p)) % len(w.text), tip, kind=np.full(len(p), 4))
         if w is Dune:
             p, tip, col = w.teeth(t)
             along = np.arange(len(p)) % TOOTH
@@ -488,12 +660,41 @@ def world(img, sc, i, v, t, s):
 
 def travel(t):
     """Total zoom at a moment: slow while a world fills the frame, fast in between."""
-    q = t / T * 2
+    wait = lambda x: HOLD * soft((x + .2) / 2.3)
+    q = (t - wait(t) - wait(t - T) + wait(0)) / (T - HOLD) * 2
     return U * (q - LINGER / (2 * np.pi) * np.sin(2 * np.pi * q))
 
 
+def clock(i, t):
+    """Seconds since world i filled the frame."""
+    return t - i // 2 * T - i % 2 * ((T - HOLD) / 2 + HOLD)
+
+
+GLITCHES = ((GRAB + .22, .07, .45), (GRAB + .58, .10, .60), (GRAB + .92, .07, .55), (SNAP, .20, 1.), (SNAP + .34, .07, .40))
+
+
+def glitching(t):
+    return max([k * (1 - .6 * (t - a) / d) for a, d, k in GLITCHES if a <= t < a + d], default=0.)
+
+
+def glitch(img, t, s):
+    """Slides strips of the picture sideways and pulls the colors apart."""
+    k = glitching(t)
+    if not k:
+        return
+    rng = np.random.default_rng(int(t * FPS) + 11)
+    end = int(1335 * s)
+    for _ in range(int(4 + 12 * k)):
+        y, tall = int(rng.random() * end), int((6 + 80 * rng.random() ** 2) * s) + 1
+        y2 = min(y + tall, end)
+        img[y:y2] = np.roll(img[y:y2], int(rng.normal() * 48 * k * s), 1) * (1 + .5 * k * rng.random())
+    gap = int(round((4 + 11 * k) * s))
+    img[:end, :, 0] = np.roll(img[:end, :, 0], gap, 1)
+    img[:end, :, 2] = np.roll(img[:end, :, 2], -gap, 1)
+
+
 def code():
-    src = "while True:\n    zoom(into=doom.eye)\n    zoom(into=worm.mouth)\n\n\n"
+    src = "while True:\n    pull(doom.mask, by=magneto)    # nope\n    zoom(into=doom.eye)\n    zoom(into=worm.mouth)\n\n\n"
     return src + inspect.getsource(travel) + "\n\n" + inspect.getsource(depth) + "\n\n" + inspect.cleandoc("\n" + inspect.getsource(Dune.throat)) + "\n"
 
 
@@ -501,13 +702,16 @@ def render(t, sc, s=1.):
     w, h = int(W * s) // 2 * 2, int(H * s) // 2 * 2
     img = np.zeros((h, w, 3), np.float32)
     u = travel(t)
+    at_time(sc, t)
     for i in range(4):                                      # mask, desert, the mask inside it, the desert inside that
         v = u - i * U
         if -U - 1.2 < v < U + .35:
-            world(img, sc, i, v, t - i * T / 2, s)
+            world(img, sc, i, v, clock(i, t), s)
+
+    glitch(img, t, s)
 
     # words, on a patch of shade so they stay readable
-    a, b = float(np.clip((1.75 - t) / .3, 0, 1)), show(t, 7.75, T - .05, .25, .25)
+    a, b = float(np.clip((2.75 - t) / .3, 0, 1)), show(t, 7.75 + HOLD, T - .05, .25, .25)
     yy = (np.arange(h) / s - 316) / 118
     img *= (1 - .86 * max(a, b) * np.exp(-yy ** 4))[:, None, None].astype(np.float32)
     g.put(img, HOOK[0], 276, 70, ICE * 1.1, a, s)
@@ -518,7 +722,8 @@ def render(t, sc, s=1.):
     if not hasattr(sc, "code"):
         sc.code = g.code_strip(code(), ((150, 200, 205), (60, 95, 100), (255, 190, 110), (70, 235, 130)), s)
     g.code_panel(img, sc.code, t / T, s)
-    return g.finish(img, s, .80, int(t * 1000))
+    flash = .65 * np.exp(-(t - SNAP) * 9) if t >= SNAP else 0.
+    return g.finish(img, s, .80 + flash, int(t * 1000))
 
 
 _job = {}

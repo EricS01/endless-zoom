@@ -1,6 +1,6 @@
 # Endless Zoom
 
-A 10 second video that zooms forever: into Doom's eye, across the desert, down the sandworm's throat, and back out at Doom. Everything is drawn with letters, in plain Python.
+An 11 second video that zooms forever. Something tries to pull Doom's mask off, it snaps back on, and you fall into his eye, across the desert, down the sandworm's throat, and back out at Doom. Everything is drawn with letters, in plain Python.
 
 ## Run it
 
