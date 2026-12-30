@@ -1,0 +1,524 @@
+"""Endless zoom: into Doom's eye, across the desert, down the worm's throat, and back out at Doom.
+
+    python zoom.py               full video
+    python zoom.py --draft       half size, faster
+    python zoom.py --still 0     one picture at that second
+
+Each world sits inside a hole in the one before it, 40 times smaller, so the camera never stops.
+"""
+import argparse, inspect, os
+from multiprocessing import Pool
+import cv2
+import numpy as np
+import glow as g
+from glow import FPS, H, W, keys, lerp, show, soft
+
+# ───────────── words on screen ─────────────
+HOOK = ("Doomsday or Dune?", "couldn't pick so I coded both")
+CTA = ("comment DOOM or DUNE", "and I'll send you the code")
+HANDLE = "@ericsamuel.dev"
+
+# ───────────── the camera ─────────────
+T = 10.0                       # seconds for one full loop through both worlds
+RATIO = 40.0                   # how much smaller each world is than the one around it
+U = np.log(RATIO)
+FAR = 3.0                      # camera distance when a world fills the frame
+MID = .365                     # height of the vanishing point on screen
+LINGER = .62                   # 0 = constant speed, near 1 = almost stops at each world
+CELL, STEP, MARGIN = 11.0, .7, 1.8    # letter size, zoom between detail levels, how far they reach past the frame
+TOOTH = 15                     # letters per tooth
+
+rgb = lambda *c: np.float32(c)
+ICE, STEEL, DARK = rgb(.86, 1, 1), rgb(.46, .66, .72), rgb(.05, .11, .13)
+GREEN, MOSS, MINT = rgb(.05, .80, .34), rgb(0, .16, .07), rgb(.62, 1, .72)
+GOLD, AMBER, CREAM = rgb(1, .70, .22), rgb(1, .42, .07), rgb(1, .88, .62)
+RUST, NIGHT, BLUE = rgb(.34, .07, .02), rgb(.03, .05, .20), rgb(.25, .45, 1)
+MOON, PINK = rgb(.72, .86, 1), rgb(1, .25, .45)
+
+
+def depth(v):
+    """Camera distance inside a world: far away it is a flat picture, up close it is a real place."""
+    return FAR * np.exp(-np.logaddexp(0, 4 * v) / 4)
+
+
+def pan(i, v):
+    """Where the camera points in world i, drifting from the middle to the way in."""
+    this, before = WORLDS[i % 2], WORLDS[(i - 1) % 2]
+    if v < 0:
+        return (pan(i - 1, v + U) - before.target) * RATIO
+    if v > U:
+        return this.target + pan(i + 1, v - U) / RATIO
+    return this.target * soft(v / U / .55)
+
+
+# ───────────── helpers ─────────────
+_grid = np.random.default_rng(3).random((256, 256)).astype(np.float32)
+
+
+def noise(x, y):
+    ix, iy = np.floor(x).astype(int), np.floor(y).astype(int)
+    fx, fy = soft(x - ix), soft(y - iy)
+    at = lambda a, b: _grid[(iy + b) % 256, (ix + a) % 256]
+    return lerp(lerp(at(0, 0), at(1, 0), fx), lerp(at(0, 1), at(1, 1), fx), fy)
+
+
+def cloud(x, y, n=4):
+    return sum(noise(x * 2 ** k + 17 * k, y * 2 ** k + 9 * k) * .5 ** (k + 1) for k in range(n))
+
+
+def segment(x, y, a, b):
+    """Distance from a point to a line between a and b."""
+    a, b = np.array(a), np.array(b) - np.array(a)
+    k = np.clip(((x - a[0]) * b[0] + (y - a[1]) * b[1]) / (b @ b), 0, 1)
+    return np.hypot(x - a[0] - k * b[0], y - a[1] - k * b[1])
+
+
+def unit(v):
+    return v / (np.linalg.norm(v, axis=-1, keepdims=True) + 1e-9)
+
+
+def ramp(v, dark, main, light):
+    v = np.clip(v, 0, 1.6)[:, None]
+    return np.where(v < .6, lerp(dark, main, v / .6), lerp(main, light, np.clip((v - .6) / .75, 0, 1))) * (.22 + 1.05 * v)
+
+
+def march(solid, c, d, m, X, Y, zs):
+    """Follows each ray from the camera until it enters something solid."""
+    at = lambda z, i: (c[0] + X[i] * (d - z) / (m * d), c[1] + Y[i] * (d - z) / (m * d), z)
+    zs = zs[zs < d - .02]
+    alive, hit = np.arange(len(X)), np.full(len(X), np.nan)
+    before = zs[0]
+    for z in zs:
+        inside = solid(*at(np.full(len(alive), z), alive)) < 0
+        if inside.any():
+            i = alive[inside]
+            hi, lo = np.full(len(i), before), np.full(len(i), z)
+            for _ in range(9):
+                mid = (hi + lo) / 2
+                deep = solid(*at(mid, i)) < 0
+                lo, hi = np.where(deep, mid, lo), np.where(deep, hi, mid)
+            hit[i] = lo
+            alive = alive[~inside]
+        before = z
+        if not len(alive):
+            break
+    return hit
+
+
+# ───────────── world 1: the mask ─────────────
+class Doom:
+    name, text = "doom", "DOOMSDAY "
+    target, gate = np.array([.17, .065]), .2          # the eye we fall into, and how deep it sits
+    steps = np.arange(.62, -.36, -.006)
+    RIVETS = [(.275, .30), (.30, .02), (.285, -.14), (.245, -.34), (.20, -.52), (.07, -.585), (.10, .27), (.19, .285)]
+
+    @staticmethod
+    def hole(x, y):
+        a = np.abs(x)
+        return np.maximum.reduce([y - (.073 + .22 * a), .015 + .16 * np.abs(a - .17) - y, .062 - a, a - .285])
+
+    @classmethod
+    def relief(cls, x, y):
+        a = np.abs(x)
+        # faceplate
+        edge = np.interp(y, [-.63, -.60, -.50, -.36, -.10, .12, .34, .44, .50], [.10, .175, .225, .27, .315, .33, .315, .26, -.10]) - a
+        brow = .085 + .22 * a
+        z = .06 + .30 * np.sqrt(np.clip(1 - (x / .43) ** 2, 0, 1)) - .10 * y ** 2
+        z += np.where(y > brow, .055 * np.exp(-(y - brow) / .13), -.022 * np.exp(-(brow - y) / .10))
+        eye = cls.hole(x, y)
+        n = np.clip((.10 - y) / .27, 0, 1)
+        z += np.where((y > -.17) & (y < .12), .10 * np.clip(1 - a / (.024 + .055 * n), 0, 1) ** .7 * n ** .5 + .025 * (a < .02), 0)
+        mouth = np.maximum(a - .165, np.abs(y + .345) - .046)
+        z += np.where(mouth < 0, -.055 + .05 * (np.abs((x / .036) % 1 - .5) < .20), .018 * (mouth < .018))
+        for p, q in (((.095, -.15), (.215, -.255)), ((.215, -.255), (.235, -.50)), ((.0, .16), (.0, .5)), ((.0, -.42), (.0, -.62)), ((.10, .20), (.31, .20))):
+            z -= .022 * np.exp(-(segment(a, y, p, q) / .006) ** 2)
+        for p in cls.RIVETS:
+            z += np.sqrt(np.clip(.017 ** 2 - (a - p[0]) ** 2 - (y - p[1]) ** 2, 0, None)) * 1.3
+        face = np.where((edge > 0) & (y > -.625), z, -9)
+        # hood and cloak
+        wide = .53 - .20 * np.clip(y - .05, 0, 1) ** 1.3 + .10 * np.clip(-.1 - y, 0, 1)
+        e = np.sqrt((x / wide) ** 2 + ((y + .02) / np.where(y > -.02, .60, 1.08)) ** 2)
+        hang = np.clip((.15 - y) / .5, 0, 1) * np.clip((e - .70) / .2, 0, 1)
+        fold = hang * (.022 * np.sin(np.arctan2(a, y + .75) * 19 + 1.5 * np.sin(y * 5)) + .008 * np.sin(a * 60 + y * 14))
+        rise = np.clip((e - .60) / .10, 0, 1)
+        hood = np.where(e < 1, np.where(e < .70, .44 * soft(rise), .06 + .38 * np.sqrt(np.clip(1 - ((e - .70) / .31) ** 2, 0, 1))) + fold, -9)
+        top = -.70 + .23 * soft(a / .36) - .50 * np.clip(a - .36, 0, 3) ** 1.25
+        cape = np.where(y < top, .16 + .15 * np.clip((top - y) / .12, 0, 1) ** .5 - .10 * a ** 2 + .045 * np.sin(17 * x + 3 * np.sin(2.5 * y) + 2 * np.sign(x)) + .018 * np.sin(39 * x + 4 * y), -9)
+        r = np.hypot(a - .43, y + .74)
+        clasp = np.where(r < .105, .40 + .02 * np.cos(r * 130) + .03 * np.sqrt(np.clip(1 - (r / .105) ** 2, 0, 1)), -9)
+        return np.where(eye < 0, -9, np.stack([face, hood, cape, clasp]))
+
+    @classmethod
+    def solid(cls, x, y, z):
+        return z - cls.relief(x, y).max(0)
+
+    @classmethod
+    def paint(cls, x, y, z, seen):
+        """Colors for every letter: seen marks the ones on the figure, the rest is the air behind it."""
+        layers = cls.relief(x, y)
+        kind, h, e = layers.argmax(0), layers.max(0), .0035
+        slope = lambda dx, dy: np.clip(cls.relief(x + dx, y + dy).max(0), h - .05, h + .05)
+        n = unit(np.stack([(slope(-e, 0) - slope(e, 0)) / (2 * e), (slope(0, -e) - slope(0, e)) / (2 * e), np.ones_like(x)], 1))
+        lit = lambda *l: np.clip(n @ unit(np.array(l, float)), 0, 1)
+        around = np.mean([slope(q * np.cos(k), q * np.sin(k)) for q in (.012, .026) for k in np.arange(6) * np.pi / 3], 0)
+        nook = np.clip(1 - 26 * np.clip(around - h, 0, 1), .12, 1)           # grooves and corners stay dark
+        eye = cls.hole(x, y)
+        fire = np.exp(-np.clip(eye, 0, 9) / .014)[:, None]
+        shade = np.clip(1 - np.clip((y - .24) / .25, 0, 1) * .75, 0, 1) * np.clip((.36 - np.abs(x)) / .07, .25, 1)
+        steel = .05 + .12 * lit(0, .1, 1) ** 4 + .72 * lit(-.6, .55, .6) ** 2.6 + 1.1 * lit(-.42, .42, .80) ** 22 + .45 * lit(.95, .1, .25) ** 3 + .06 * noise(x * 40, y * 40)
+        cloth = .03 + .70 * lit(-.7, .6, .45) ** 2.2 + .55 * lit(.9, .25, .2) ** 2.4
+        cloth = cloth * np.where(kind == 1, np.clip((h - .04) / .34, .02, 1), np.clip((-.38 - y) / .22, 0, 1))
+        col = np.where((kind == 0)[:, None], ramp(steel * shade * nook, DARK, STEEL, ICE), ramp(cloth * nook ** .5, MOSS, GREEN, MINT))
+        col = np.where((kind == 3)[:, None], ramp(.15 + .9 * lit(-.5, .6, .6) ** 2, RUST, GOLD, CREAM), col)
+        col += AMBER * fire * .55 * (kind == 0)[:, None]
+        # the air: smoke, and a ring of old magic
+        r, a = np.hypot(x, y - .05), np.arctan2(y - .05, x)
+        ring = sum(w * np.exp(-((r - q) / .013) ** 2) for q, w in ((.92, .9), (1.02, .5), (1.62, .8), (1.78, .5), (2.6, .7), (3.4, .7), (4.6, .6)))
+        rune = ((np.floor(a / np.pi * 48) % 2 == 0) & (np.abs(r - .97) < .022)) * .55 + ((np.floor(a / np.pi * 30) % 3 != 0) & (np.abs(r - 1.70) < .045)) * .40
+        star = sum(np.exp(-(segment(x, y - .05, 1.62 * np.array([np.cos(q), np.sin(q)]), 1.62 * np.array([np.cos(q + 2.4), np.sin(q + 2.4)])) / .010) ** 2) for q in np.arange(9) * 2 * np.pi / 9 + .3)
+        smoke = np.clip(cloud(x * 1.3 + 4, y * 1.3 + 2, 5) - .36, 0, 1) * 1.1
+        air = ramp(np.clip(smoke + ring + rune + .5 * star, 0, 1.3), MOSS * .6, GREEN * .75, MINT) * .62
+        return np.where(seen[:, None], col, air)
+
+    @classmethod
+    def behind(cls, x, y):
+        return np.full(len(x), -.8)
+
+    @staticmethod
+    def drift(t, r):
+        """Embers rising past the hood."""
+        p = np.stack([(r[:, 0] - .5) * 5, (r[:, 1] + (.03 + .05 * r[:, 3]) * t) % 1 * 5 - 2.5, r[:, 2] * 2.6 - .9], 1)
+        p[:, 0] += .05 * np.sin(t * 1.3 + r[:, 4] * 9)
+        return p, lerp(GREEN, MINT, r[:, 5:6]) * np.sin(np.pi * ((p[:, 1:2] + 2.5) / 5)) * (.5 + .5 * np.sin(t * 3 + r[:, 4:5] * 40))
+
+
+# ───────────── world 2: the desert ─────────────
+def _worm():
+    p = np.array([[-.16, .13, .90], [-.16, .24, -1.0], [1.75, .95, -2.0], [1.55, -1.3, -1.1]])
+    s = np.linspace(0, 1, 30)[:, None]
+    return ((1 - s) ** 3 * p[0] + 3 * s * (1 - s) ** 2 * p[1] + 3 * s ** 2 * (1 - s) * p[2] + s ** 3 * p[3]).astype(np.float32)
+
+
+class Dune:
+    name, text = "dune", "DUNE "
+    target, gate = np.array([-.16, .13]), 0.
+    steps = np.concatenate([np.arange(2.9, -2.6, -.02), -2.6 - np.cumsum(np.linspace(.03, .4, 65))])
+    SKY = -16.
+    LINE = _worm()
+
+    @staticmethod
+    def hole(x, y):
+        return np.hypot(x + .16, y - .13) - .068
+
+    @staticmethod
+    def throat(z):
+        return .068 + .235 * np.clip(z / .9, 0, 1.1) ** 1.15 + .010 * np.sin(z * 55) * np.clip(z * 8, 0, 1)
+
+    @staticmethod
+    def sand(x, z):
+        crest = lambda q: 1 - np.abs(np.sin(q)) ** .8
+        far = np.clip((-z - 2) / 8, 0, 1)
+        bend = 1.6 * noise(x * .5 + 40, z * .4 + 40)
+        y = -.80 + .24 * crest(x * .95 + z * .55 + bend) + .13 * crest(x * .5 - z * 1.25 + 1.5 * bend + 1) + far * (.80 * crest(x * .28 + z * .18 + bend * 1.3 + .6) - .10)
+        return y + .22 * np.exp(-((x - 1.5) ** 2 + (z + 1.15) ** 2) / .5)
+
+    @classmethod
+    def worm(cls, x, y, z):
+        """Distance to the body, and how far along it we are."""
+        best, along = np.full(len(x), 9., np.float32), np.zeros(len(x), np.float32)
+        near = np.flatnonzero((z < .95) & (z > -2.6) & (x > -.75) & (x < 2.4) & (y < 1.3))
+        if len(near):
+            P = np.stack([x[near], y[near], z[near]], 1).astype(np.float32)
+            b, s = np.full(len(near), 99., np.float32), np.zeros(len(near), np.float32)
+            for i, (p, q) in enumerate(zip(cls.LINE, cls.LINE[1:])):
+                d, w = q - p, P - p
+                k = np.clip(w @ d / (d @ d), 0, 1)
+                r = np.linalg.norm(w - k[:, None] * d, axis=1)
+                closer = r < b
+                b, s = np.where(closer, r, b), np.where(closer, i + k, s)
+            best[near], along[near] = b, s / (len(cls.LINE) - 1)
+        plate = (along * 17) % 1
+        rock = noise(x * 7 + z * 5, y * 7 - z * 3) * .6 + noise(x * 17 - z * 9, y * 17 + z * 13) * .4
+        return best - .335 * (1 + .24 * along) * (1 + .13 * plate ** 2 - .10 * np.exp(-(plate / .12) ** 2) + .13 * (rock - .5)), along
+
+    @classmethod
+    def solid(cls, x, y, z):
+        a = np.arctan2(y - .13, x + .16)
+        lip = .87 + .05 * np.cos(3 * a + .6) + .05 * noise(a * 4 + 20, a * 0) + .02 * np.sin(a * 23)
+        body = np.maximum(cls.worm(x, y, z)[0], z - lip)
+        body = np.maximum(body, np.where(z > -.4, cls.throat(z) - np.hypot(x + .16, y - .13), -9))
+        return np.minimum(body, y - cls.sand(x, z))
+
+    @classmethod
+    def paint(cls, x, y, z, seen):
+        e = .004 + .004 * np.abs(z)
+        z0 = np.where(seen, z, 0)
+        f = lambda dx, dy, dz: cls.solid(x + dx * e, y + dy * e, z0 + dz * e)
+        n = unit(np.stack([f(1, 0, 0) - f(-1, 0, 0), f(0, 1, 0) - f(0, -1, 0), f(0, 0, 1) - f(0, 0, -1)], 1))
+        bare = seen & (y - cls.sand(x, z0) < cls.worm(x, y, z0)[0])
+        n = np.where(bare[:, None], unit(n * rgb(2.6, 1, 2.6)), n)          # steeper light than the real slopes, like a low sun
+        lit = lambda *l: np.clip(n @ unit(np.array(l, float)), 0, 1)
+        dist, along = cls.worm(x, y, z0)
+        r = np.hypot(x + .16, y - .13)
+        inside = (z0 > -.05) & (z0 < .93) & (r < cls.throat(z0) + .02)
+        body = (dist < y - cls.sand(x, z0)) & ~inside
+        far = np.clip(-z0 / 14, 0, 1)
+        # sand: warm on one side of every crest, violet on the other
+        ripple = .10 * np.sin((x * 2.2 + z0 * 5 + 2 * noise(x * 2, z0 * 2)) * 9) * np.exp(-np.abs(z0) * .35)
+        v = .03 + 1.15 * lit(-.88, .34, -.10) ** 1.5 + ripple + .12 * noise(x * 9, z0 * 9)
+        col = ramp(v * lerp(1, .8, far), RUST, AMBER, CREAM) + rgb(.10, .03, .30) * lit(.9, .3, .2)[:, None]
+        # worm: dark hide, warm light from the left, moonlight along the top
+        hide = .12 + 1.0 * lit(-.8, .25, .5) ** 1.6 * (.55 + .45 * np.clip(((along * 17) % 1) * 3, 0, 1)) * (.55 + .9 * noise(x * 15 + z0 * 9, y * 15)) + .10 * noise(along * 160, np.arctan2(y, x) * 9)
+        skin = ramp(hide, rgb(.10, .03, .05), rgb(.80, .34, .16), CREAM) + MOON * (.95 * lit(.35, .92, .1) ** 3)[:, None]
+        lip = np.clip((z0 - .80) / .08, 0, 1) * (r < .42)
+        col = np.where(body[:, None], skin + CREAM * (.30 * lip)[:, None], col)
+        # throat: red walls, then green light from whatever is down there
+        deep = np.clip(z0 / .9, 0, 1)
+        wall = ramp(.10 + .40 * deep * (.6 + .4 * np.sin(z0 * 55)) + .12 * noise(np.arctan2(y - .13, x + .16) * 7, z0 * 14), rgb(.12, .01, .02), rgb(.80, .16, .08), AMBER)
+        col = np.where(inside[:, None], wall + GREEN * (.55 * np.exp(-deep / .16) * (.45 + .55 * np.sin(z0 * 110) ** 2))[:, None], col)
+        # sky: two moons over a blue night
+        k = 2.5 / (2.5 - cls.SKY)
+        sx, sy = x * k, y * k
+        air = .10 + .50 * np.exp(-np.clip(sy, 0, 9) / .30) + .55 * np.clip(cloud(sx * 2.2 + 3 + sy, sy * 3.4 + 7, 5) - .40, 0, 1)
+        sky = ramp(air, NIGHT, BLUE * .8, MOON) * .55
+        for mx, my, mr, w in ((-.56, .74, .17, 1.15), (-.20, .93, .075, .95)):
+            q = np.hypot(sx - mx, sy - my) / mr
+            face = np.sqrt(np.clip(1 - q ** 2, 0, 1))
+            glare = np.clip((sx - mx) * -.7 + (sy - my) * .5, -1, 1) / mr
+            sky = np.where((q < 1)[:, None], MOON * (w * np.clip(.35 + .55 * glare + .35 * face - .35 * cloud(sx * 14, sy * 14, 3), .06, 2))[:, None], sky + BLUE * (.45 * np.exp(-(q - 1) / .5))[:, None])
+        return np.where(seen[:, None], col, sky)
+
+    @classmethod
+    def behind(cls, x, y):
+        return np.full(len(x), cls.SKY)
+
+    @staticmethod
+    def drift(t, r):
+        """Sand on the wind."""
+        p = np.stack([(r[:, 0] + (.05 + .07 * r[:, 3]) * t) % 1 * 7 - 3.5, -.62 + 1.3 * r[:, 1] ** 2.2, r[:, 2] * 5 - 2.8], 1)
+        p[:, 1] += .04 * np.sin(p[:, 0] * 3 + r[:, 4] * 9)
+        glow = np.sin(np.pi * (p[:, 0] + 3.5) / 7) * .8
+        age, k = (r[:, 0] + t * (.28 + .2 * r[:, 3])) % 1, np.arange(len(r))
+        turn = np.pi * (1.08 + .84 * r[:, 1])
+        fall = np.stack([-.16 + .335 * np.cos(turn), .13 + .335 * np.sin(turn) - 1.0 * age ** 2, .80 - .5 * r[:, 2] + .15 * age], 1)
+        burst = np.stack([1.45 + (r[:, 1] - .5) * (.9 + 1.1 * age), -.62 + 1.5 * age * (1 - age) * r[:, 4], -.7 + .9 * (r[:, 2] - .5)], 1)
+        p = np.where((k % 5 < 2)[:, None], fall, np.where((k % 5 == 2)[:, None], burst, p))
+        glow = np.where(k % 5 < 3, np.sin(np.pi * age) * .9, glow)
+        return p, lerp(AMBER, CREAM, r[:, 5:6]) * glow[:, None]
+
+    @staticmethod
+    def teeth(t):
+        """Rings of long teeth, each one a strand of letters leaning into the throat."""
+        P, Q, col = [], [], []
+        for k, (z, count, reach) in enumerate(((.90, 52, .46), (.66, 40, .50), (.44, 30, .50), (.25, 22, .44))):
+            a = (np.arange(count) + .5 * (k % 2)) * 2 * np.pi / count
+            u = np.linspace(0, 1, TOOTH)
+            A, V = np.meshgrid(a, u, indexing="ij")
+            rim = Dune.throat(z) * (1 + .03 * np.sin(t * 1.9 - k * .8))
+            def curve(V):
+                R = rim * (1 - reach * V * (1 + .10 * np.sin(A * 5 + k)))
+                bend = A + .10 * V ** 2 * np.sin(t * 1.5 + A * 3 + k)
+                return np.stack([-.16 + R * np.cos(bend), .13 + R * np.sin(bend), z + .05 * np.sin(np.pi * V) - .16 * V ** 1.5 * (z / .9 + .2)], -1).reshape(-1, 3)
+            P.append(curve(V)); Q.append(curve(V + .05))
+            v = V.reshape(-1, 1)
+            col.append(lerp(AMBER * .8, lerp(CREAM, ICE, .5) * 1.25, v ** .8) * lerp(.22, 1, z / .9) + GREEN * .25 * np.exp(-z / .22))
+        return np.concatenate(P), np.concatenate(Q), np.concatenate(col)
+
+
+WORLDS = [Doom, Dune]
+
+
+# ───────────── turning worlds into letters ─────────────
+LEVELS = np.arange(-1.75, 3.6, STEP)
+
+
+def layer(job):
+    """Letters stuck to every surface that is in view at one zoom level."""
+    i, v = job
+    w, half = WORLDS[i], W / 2
+    d, m, c = depth(v), np.exp(v), pan(i, v)
+    ch = CELL * (.8 if v < 0 else 1)
+    cw = ch * .62
+    nx, ny = int(MARGIN * half / cw), int(MARGIN * 720 / ch)
+    col, row = (q.ravel() for q in np.meshgrid(np.arange(-nx, nx + 1), np.arange(-ny, ny + 1)))
+    X, Y = col * cw / half, row * ch / half
+    spot = lambda z: (c[0] + X * (d - z) / (m * d), c[1] + Y * (d - z) / (m * d))
+    z = march(w.solid, c, d, m, X, Y, w.steps)
+    seen = np.isfinite(z)
+    through = np.zeros(len(X), bool)
+    if d > w.gate:                                          # rays that fall through the hole belong to the next world
+        hx, hy = spot(w.gate)
+        through = (w.hole(hx, hy) < 0) & (np.nan_to_num(z, nan=-99) < w.gate)
+    else:                                                   # already past it: nothing of this world is left ahead
+        through[:] = True
+    z = np.where(seen, z, w.behind(*spot(.12)))
+    z = np.where(z > d - .03, np.nan, z)
+    x, y = spot(z)
+    ok = ~through & np.isfinite(z)
+    paint = w.paint(x[ok], y[ok], z[ok], seen[ok])
+    keep = paint.max(1) > .02
+    return dict(p=np.stack([x[ok], y[ok], z[ok]], 1)[keep].astype(np.float32), c=paint[keep].astype(np.float32),
+                t=((col - 7 * row) % len(w.text))[ok][keep].astype(np.int8), u=(ch * (d - z[ok][keep]) / (m * d)).astype(np.float32))
+
+
+def build():
+    """Both worlds at several zoom levels, so there is always finer detail to fall into. Kept in cache/."""
+    here = os.path.dirname(os.path.abspath(__file__))
+    path = os.path.join(here, "cache", "worlds.npz")
+    if not os.path.exists(path) or os.path.getmtime(path) < os.path.getmtime(__file__):
+        jobs = [(i, v) for i in range(2) for v in LEVELS]
+        with Pool(min(8, os.cpu_count() or 2)) as pool:
+            done = pool.map(layer, jobs, chunksize=1)
+        os.makedirs(os.path.dirname(path), exist_ok=True)
+        np.savez(path, **{f"{k}{n}": a for n, one in enumerate(done) for k, a in one.items()})
+    f = np.load(path)
+    get = lambda n: {k: f[f"{k}{n}"] for k in "pctu"}
+    return [[get(i * len(LEVELS) + j) for j in range(len(LEVELS))] for i in range(2)]
+
+
+class Scene:
+    def __init__(self):
+        self.layers = build()
+        self.dust = np.random.default_rng(5).random((2, 1100, 6))
+
+
+def world(img, sc, i, v, t, s):
+    """Draws one world at zoom level v. 0 fills the frame, U puts the camera at the next world."""
+    w, half, (h, wd) = WORLDS[i % 2], W / 2 * s, img.shape[:2]
+    d, m, c = depth(v), np.exp(v), pan(i, v)
+    sway = .10 * np.sin(t * .9 + .5) * (1 - soft(v / 1.3)) * soft((v + 2.2) / 1.6)
+    cs, sn = np.cos(sway), np.sin(sway)
+    fade = float(soft((v + U + 1.2) / .9))
+
+    def project(p):
+        x = p[:, 0] - w.target[0]
+        x, z = w.target[0] + cs * x + sn * p[:, 2], cs * p[:, 2] - sn * x
+        k = m * d / np.maximum(d - z, 1e-3)
+        return k * (x - c[0]), k * (p[:, 1] - c[1]), k, d - z
+
+    outer = WORLDS[(i - 1) % 2]
+    D, M, C = depth(v + U), np.exp(v + U), pan(i - 1, v + U)
+
+    def draw(p, col, size, chars, tip=None, twin=0.):
+        X, Y, k, gap = project(p)
+        X = X - twin
+        ok = (gap > .035) & (np.abs(X) < 1.12) & (Y < 1.45) & (Y > -1.3)
+        a = np.clip((gap - .035) / .05, 0, 1) * fade
+        px = size * k * s
+        a = a * np.clip((120 * s - px) / (60 * s), 0, 1)
+        if w.gate:
+            a = np.where(p[:, 2] < w.gate, a * np.clip((d - w.gate) / .08, 0, 1), a)
+        if D > outer.gate:                                  # only visible through the hole in the world around it
+            q = (D - outer.gate) / (M * D)
+            a = a * np.clip(-outer.hole(C[0] + X * q, C[1] + Y * q) / q / .02, 0, 1)
+            if outer is Doom:                               # each eye shows its own copy
+                a = a * ((C[0] + X * q > 0) == (twin == 0))
+        y = MID * H * s - Y * half
+        a = a * np.clip((1335 - y / s) / 110, 0, 1)
+        on = np.flatnonzero(ok & (a > .012))
+        x, y, px, col = wd / 2 + X[on] * half, y[on], px[on], col[on] * a[on, None]
+        tiny = px < 5.5
+        if tiny.any():
+            g.dots(img, x[tiny], y[tiny], (col[tiny] * (.30 * px[tiny] ** 2)[:, None]).astype(np.float32))
+        big = np.flatnonzero(~tiny)
+        if len(big):
+            ang = np.zeros(len(big), int)
+            if tip is not None:
+                X2, Y2, _, _ = project(tip[on[big]])
+                ang = np.round(np.degrees(np.arctan2(-(Y2 - Y[on[big]]), X2 - X[on[big]])) / 360 * g.ANGLES).astype(int) % g.ANGLES
+            g.splat(img, x[big], y[big], np.round(px[big]).astype(int), ang, [w.text[q] for q in chars[on[big]]], col[big].astype(np.float32))
+
+    L = sc.layers[i % 2]
+    f = np.clip((v - LEVELS[0]) / STEP, 0, len(L) - 1)
+    j = min(int(f), len(L) - 2)
+    pulse = lambda p: 1 + .55 * np.exp(-((np.hypot(p[:, 0] - w.target[0], p[:, 1] - w.target[1]) - (t + 1.4) * .75) / .13) ** 2)[:, None]
+    if v < -1.9:                                            # still far away: just a warm glow behind the eyes
+        page, img = img, np.zeros_like(img)
+    twins = (0., 2 * outer.target[0] * M) if outer is Doom and D > outer.gate and v < -1. else (0.,)
+    for q, share in ((j, 1 - soft(f - j)), (j + 1, soft(f - j))):
+        if share > .01:
+            p = L[q]["p"]
+            for twin in twins:
+                draw(p, L[q]["c"] * share * pulse(p), L[q]["u"], L[q]["t"], twin=twin)
+    if v > -2.6:
+        r = sc.dust[i % 2]
+        p, col = w.drift(t + 20, r)
+        draw(p, col * .9 * float(soft((v + 2.6) / 1.5)), np.full(len(p), 11.), (r[:, 0] * 97).astype(int) % len(w.text))
+        if w is Dune:
+            p, tip, col = w.teeth(t)
+            along = np.arange(len(p)) % TOOTH
+            draw(p, col, 13 - 7.5 * along / TOOTH, (along + np.arange(len(p)) // TOOTH) % 4, tip)
+    if v < -1.9:
+        near = float(soft((v + 2.6) / .7))
+        tint = (AMBER * 1.5 + .12) if w is Dune else GREEN * .9 + .15
+        soften = cv2.GaussianBlur(img, (0, 0), 3.2 * s + .4)
+        page += lerp(soften.max(2, keepdims=True) * tint * 2.4, img, near).astype(np.float32)
+
+
+def travel(t):
+    """Total zoom at a moment: slow while a world fills the frame, fast in between."""
+    q = t / T * 2
+    return U * (q - LINGER / (2 * np.pi) * np.sin(2 * np.pi * q))
+
+
+def code():
+    src = "while True:\n    zoom(into=doom.eye)\n    zoom(into=worm.mouth)\n\n\n"
+    return src + inspect.getsource(travel) + "\n\n" + inspect.getsource(depth) + "\n\n" + inspect.cleandoc("\n" + inspect.getsource(Dune.throat)) + "\n"
+
+
+def render(t, sc, s=1.):
+    w, h = int(W * s) // 2 * 2, int(H * s) // 2 * 2
+    img = np.zeros((h, w, 3), np.float32)
+    u = travel(t)
+    for i in range(4):                                      # mask, desert, the mask inside it, the desert inside that
+        v = u - i * U
+        if -U - 1.2 < v < U + .35:
+            world(img, sc, i, v, t - i * T / 2, s)
+
+    # words, on a patch of shade so they stay readable
+    a, b = float(np.clip((1.75 - t) / .3, 0, 1)), show(t, 7.75, T - .05, .25, .25)
+    yy = (np.arange(h) / s - 316) / 118
+    img *= (1 - .86 * max(a, b) * np.exp(-yy ** 4))[:, None, None].astype(np.float32)
+    g.put(img, HOOK[0], 276, 70, ICE * 1.1, a, s)
+    g.put(img, HOOK[1], 360, 46, AMBER * 1.5 + .1, a, s)
+    g.put(img, CTA[0], 276, 66, MINT * 1.15, b, s)
+    g.put(img, CTA[1], 360, 44, ICE * .95, b, s)
+    g.put(img, HANDLE, 1352, 24, STEEL * 1.1, 1.2, s, bold=False)
+    if not hasattr(sc, "code"):
+        sc.code = g.code_strip(code(), ((150, 200, 205), (60, 95, 100), (255, 190, 110), (70, 235, 130)), s)
+    g.code_panel(img, sc.code, t / T, s)
+    return g.finish(img, s, .80, int(t * 1000))
+
+
+_job = {}
+
+
+def _init(s):
+    cv2.setNumThreads(1)
+    _job.update(sc=Scene(), s=s)
+
+
+def _work(n):
+    return render(n / FPS, _job["sc"], _job["s"]).tobytes()
+
+
+def _still(t):
+    return render(t, _job["sc"], _job["s"])
+
+
+def main():
+    ap = argparse.ArgumentParser()
+    ap.add_argument("--draft", action="store_true"); ap.add_argument("--still", type=float, nargs="+"); ap.add_argument("--out", default="")
+    a = ap.parse_args()
+    s = .5 if a.draft else 1.
+    build()                                                 # once, before the workers start
+    if a.still is not None:
+        out = a.out or "zoom.png"
+        with Pool(min(8, len(a.still)), _init, (s,)) as pool:
+            cv2.imwrite(out, np.concatenate(pool.map(_still, a.still, chunksize=1), 1)[..., ::-1])
+        return print("Saved", out)
+    g.write_video(a.out or "zoom.mp4", round(T * FPS), s, _init, _work)
+
+
+if __name__ == "__main__":
+    main()
